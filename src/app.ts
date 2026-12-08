@@ -1,11 +1,6 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+import { PanelHost, applyHostContext } from './panel-host';
 import manifest from '../plugin.json';
 import { Marked } from 'marked';
-import { z } from 'zod';
 
 interface ProjectSummary {
   cwd: string;
@@ -277,7 +272,7 @@ let scrollSaveTimer: number | null = null;
 let searchDebounceTimer: number | null = null;
 let toastTimer: number | null = null;
 
-const app = new App({ name: 'Codex Viewer', version: manifest.version }, {});
+const app = new PanelHost();
 
 function showToast(msg: string) {
   state.toast = msg;
@@ -763,13 +758,8 @@ async function handleLinkClick(rawHref: string) {
     }
     // Use the canonical path in both the host side pane and the fallback drawer.
     try {
-      const result = await app.request(
-        {
-          method: 'com.google.antigravity/toggle-aux-pane',
-          params: { tabType: 'fileView', uri: 'file://' + localPath.split('/').map(encodeURIComponent).join('/') },
-        },
-        z.object({ isError: z.boolean().optional() }).passthrough()
-      );
+      const uri = 'file://' + localPath.split('/').map(encodeURIComponent).join('/');
+      const result = await app.openFilePane(uri);
       if (!result?.isError) return;
     } catch {
       // fall through to built-in drawer
@@ -1050,7 +1040,7 @@ async function fetchSessionDetail(sessionId: string, silent = false) {
   }
 
   state.selectedId = sessionId;
-  state.mobileView = 'detail';
+  if (!silent) state.mobileView = 'detail';
   if (silent) {
     detailPollInFlight = true;
   } else {
@@ -1116,6 +1106,7 @@ async function fetchSessionDetail(sessionId: string, silent = false) {
     }
   } catch (err) {
     if (!silent && request === detailRequest) {
+      if (!state.detail) state.mobileView = 'list';
       state.error = err instanceof Error ? err.message : String(err);
       render();
     }
@@ -2197,9 +2188,17 @@ app.ontoolinput = (input) => {
   render();
 };
 
-app.ontoolresult = (result) => {
+app.ontoolresult = async (result) => {
   state.loadingList = false;
-  const sc = result._meta?.viewer as
+  let viewer;
+  try {
+    viewer = await app.unpack(result._meta?.viewer);
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : '无法加载会话列表';
+    render();
+    return;
+  }
+  const sc = viewer as
     | {
         projects?: ProjectSummary[];
         sessions?: SessionSummary[];
@@ -2234,10 +2233,7 @@ app.ontoolresult = (result) => {
   render();
 };
 
-app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
+app.onhostcontextchanged = applyHostContext;
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
@@ -2266,11 +2262,8 @@ window.addEventListener('keydown', (e) => {
 
 async function init() {
   render();
-  await app.connect();
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  const caps = app.getHostCapabilities();
+  const { hostContext, hostCapabilities: caps } = await app.connect(manifest.version);
+  if (hostContext) applyHostContext(hostContext);
   state.canSendMessage = Boolean(caps?.message);
   state.canOpenLinks = Boolean(caps?.openLinks);
   startDefaultAutoSync();
@@ -2280,4 +2273,7 @@ async function init() {
   }
 }
 
-void init();
+void init().catch(error => {
+  state.error = error instanceof Error ? error.message : '无法连接 AGY';
+  render();
+});

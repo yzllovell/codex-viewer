@@ -3055,15 +3055,15 @@ var require_compile = __commonJS({
       var _a3;
       if (((_a3 = parsedRef.fragment) === null || _a3 === void 0 ? void 0 : _a3[0]) !== "/")
         return;
-      for (const part of parsedRef.fragment.slice(1).split("/")) {
+      for (const part2 of parsedRef.fragment.slice(1).split("/")) {
         if (typeof schema === "boolean")
           return;
-        const partSchema = schema[(0, util_1.unescapeFragment)(part)];
+        const partSchema = schema[(0, util_1.unescapeFragment)(part2)];
         if (partSchema === void 0)
           return;
         schema = partSchema;
         const schId = typeof schema === "object" && schema[this.opts.schemaId];
-        if (!PREVENT_SCOPE_CHANGE.has(part) && schId) {
+        if (!PREVENT_SCOPE_CHANGE.has(part2) && schId) {
           baseId = (0, resolve_1.resolveUrl)(this.opts.uriResolver, baseId, schId);
         }
       }
@@ -3203,15 +3203,15 @@ var require_utils = __commonJS({
       const parts = left.concat(right);
       let hextetCount = 0;
       for (let i = 0; i < parts.length; i++) {
-        const part = parts[i];
-        if (part === "") return void 0;
-        if (part.indexOf(".") !== -1) {
-          if (i !== parts.length - 1 || compression !== -1 && right.length === 0 || !isIPv4(part)) return void 0;
+        const part2 = parts[i];
+        if (part2 === "") return void 0;
+        if (part2.indexOf(".") !== -1) {
+          if (i !== parts.length - 1 || compression !== -1 && right.length === 0 || !isIPv4(part2)) return void 0;
           hextetCount += 2;
           continue;
         }
-        if (!isHextet(part)) return void 0;
-        parts[i] = parseInt(part, 16).toString(16);
+        if (!isHextet(part2)) return void 0;
+        parts[i] = parseInt(part2, 16).toString(16);
         hextetCount++;
       }
       if (compression === -1) {
@@ -7254,6 +7254,52 @@ var require_dist = __commonJS({
 
 // src/server.mjs
 import fs from "node:fs";
+
+// src/panel-transfer.mjs
+import { randomUUID } from "node:crypto";
+import { gzipSync } from "node:zlib";
+var chunkBytes = 96 * 1024;
+var idleMs = 12e4;
+var snapshots = /* @__PURE__ */ new Map();
+var maxCachedBytes = 64 * 1024 * 1024;
+var cachedBytes = 0;
+function discard(id) {
+  const snapshot = snapshots.get(id);
+  if (!snapshot) return;
+  clearTimeout(snapshot.timer);
+  cachedBytes -= snapshot.bytes.length;
+  snapshots.delete(id);
+}
+function part(bytes, index) {
+  return bytes.subarray(index * chunkBytes, (index + 1) * chunkBytes).toString("base64");
+}
+function packPanelData(value, compress = false) {
+  const json = JSON.stringify(value);
+  if (Buffer.byteLength(json) <= chunkBytes) return value;
+  const bytes = compress ? gzipSync(json, { level: 1 }) : Buffer.from(json);
+  const count = Math.ceil(bytes.length / chunkBytes);
+  const id = randomUUID();
+  if (count > 1) {
+    if (bytes.length > maxCachedBytes) throw new Error("Result too large. Request fewer turns.");
+    while (cachedBytes + bytes.length > maxCachedBytes) discard(snapshots.keys().next().value);
+    const timer = setTimeout(() => discard(id), idleMs);
+    timer.unref();
+    snapshots.set(id, { bytes, timer });
+    cachedBytes += bytes.length;
+  }
+  return { panelTransfer: { id, count, gzip: compress, first: part(bytes, 0) } };
+}
+function readPanelChunk(id, index) {
+  const snapshot = snapshots.get(id);
+  if (!snapshot) throw new Error("Transfer expired. Refresh to try again.");
+  if (!Number.isSafeInteger(index) || index < 1 || index >= Math.ceil(snapshot.bytes.length / chunkBytes)) {
+    throw new Error("Unknown transfer chunk");
+  }
+  snapshot.timer.refresh();
+  return { data: part(snapshot.bytes, index) };
+}
+
+// src/server.mjs
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -11813,11 +11859,11 @@ function foldObjects(members2) {
         continue;
       const parts = [];
       for (const other of objects) {
-        const part = other.properties?.[key] ?? undeclaredConstraint(other);
-        if (part === null || part === void 0)
+        const part2 = other.properties?.[key] ?? undeclaredConstraint(other);
+        if (part2 === null || part2 === void 0)
           continue;
-        if (!parts.some((seen) => JSON.stringify(seen) === JSON.stringify(part)))
-          parts.push(part);
+        if (!parts.some((seen) => JSON.stringify(seen) === JSON.stringify(part2)))
+          parts.push(part2);
       }
       const merged = parts.length === 1 ? parts[0] : foldObjects(parts) ?? { allOf: parts };
       assignProp(properties, key, merged);
@@ -18187,6 +18233,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       }
     },
     {
+      name: "read_panel_chunk",
+      description: "Read one part of a pending panel response.",
+      inputSchema: {
+        type: "object",
+        properties: { id: { type: "string" }, index: { type: "integer", minimum: 1 } },
+        required: ["id", "index"]
+      },
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    {
       name: "list_codex_sessions",
       description: "Read-only query of local Codex sessions from state_5.sqlite.",
       inputSchema: {
@@ -18320,6 +18376,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args = {} } = request.params;
   try {
+    if (name === "read_panel_chunk") {
+      return { content: [], structuredContent: readPanelChunk(args.id, args.index) };
+    }
+    const pack = (value) => packPanelData(value, request.params._meta?.["codex-viewer/gzip"] === true);
     if (name === "open_codex_viewer") {
       const uiState = loadUiState();
       const listing = listProjectsAndSessions({
@@ -18339,12 +18399,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           }
         ],
         _meta: {
-          viewer: {
+          viewer: packPanelData({
             ...listing,
             initialSessionId: visibleSelection ? initialSessionId : "",
             initialCwd,
             uiState
-          }
+          })
         }
       };
     }
@@ -18363,10 +18423,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             text: `Found ${listing.sessions.length} Codex sessions.`
           }
         ],
-        structuredContent: {
+        structuredContent: pack({
           ...listing,
           uiState: loadUiState()
-        }
+        })
       };
     }
     if (name === "get_codex_session") {
@@ -18379,7 +18439,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (detail.unchanged) {
         return {
           content: [{ type: "text", text: "Unchanged." }],
-          structuredContent: detail
+          structuredContent: pack(detail)
         };
       }
       return {
@@ -18389,21 +18449,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             text: `Loaded session ${detail.session.id} (${detail.turns.length}/${detail.totalTurns} turns).`
           }
         ],
-        structuredContent: detail
+        structuredContent: pack(detail)
       };
     }
     if (name === "get_codex_image") {
       const img = getSessionImage(args);
       return {
         content: [{ type: "text", text: img.dataUrl ? "Image loaded." : "Image unavailable." }],
-        structuredContent: img
+        structuredContent: pack(img)
       };
     }
     if (name === "save_viewer_state") {
       const saved = saveUiState(args);
       return {
         content: [{ type: "text", text: "UI state saved." }],
-        structuredContent: { ok: true, uiState: saved }
+        structuredContent: pack({ ok: true, uiState: saved })
       };
     }
     if (name === "read_local_file") {
@@ -18414,7 +18474,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const preview = readLocalFilePreview(file, args.line);
       return {
         content: [{ type: "text", text: `Loaded file ${preview.name}.` }],
-        structuredContent: preview
+        structuredContent: pack(preview)
       };
     }
     if (name === "open_in_os") {

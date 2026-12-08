@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { packPanelData, readPanelChunk } from './panel-transfer.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -1333,6 +1334,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: 'read_panel_chunk',
+      description: 'Read one part of a pending panel response.',
+      inputSchema: {
+        type: 'object',
+        properties: { id: { type: 'string' }, index: { type: 'integer', minimum: 1 } },
+        required: ['id', 'index'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
       name: 'list_codex_sessions',
       description: 'Read-only query of local Codex sessions from state_5.sqlite.',
       inputSchema: {
@@ -1468,6 +1479,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args = {} } = request.params;
 
   try {
+    if (name === 'read_panel_chunk') {
+      return { content: [], structuredContent: readPanelChunk(args.id, args.index) };
+    }
+    const pack = value => packPanelData(value, request.params._meta?.['codex-viewer/gzip'] === true);
     if (name === 'open_codex_viewer') {
       const uiState = loadUiState();
       const listing = listProjectsAndSessions({
@@ -1492,12 +1507,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           },
         ],
         _meta: {
-          viewer: {
+          viewer: packPanelData({
             ...listing,
             initialSessionId: visibleSelection ? initialSessionId : '',
             initialCwd,
             uiState,
-          },
+          }),
         },
       };
     }
@@ -1517,10 +1532,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             text: `Found ${listing.sessions.length} Codex sessions.`,
           },
         ],
-        structuredContent: {
+        structuredContent: pack({
           ...listing,
           uiState: loadUiState(),
-        },
+        }),
       };
     }
 
@@ -1534,7 +1549,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       if (detail.unchanged) {
         return {
           content: [{ type: 'text', text: 'Unchanged.' }],
-          structuredContent: detail,
+          structuredContent: pack(detail),
         };
       }
       return {
@@ -1544,7 +1559,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             text: `Loaded session ${detail.session.id} (${detail.turns.length}/${detail.totalTurns} turns).`,
           },
         ],
-        structuredContent: detail,
+        structuredContent: pack(detail),
       };
     }
 
@@ -1552,7 +1567,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const img = getSessionImage(args);
       return {
         content: [{ type: 'text', text: img.dataUrl ? 'Image loaded.' : 'Image unavailable.' }],
-        structuredContent: img,
+        structuredContent: pack(img),
       };
     }
 
@@ -1560,7 +1575,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const saved = saveUiState(args);
       return {
         content: [{ type: 'text', text: 'UI state saved.' }],
-        structuredContent: { ok: true, uiState: saved },
+        structuredContent: pack({ ok: true, uiState: saved }),
       };
     }
 
@@ -1572,7 +1587,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const preview = readLocalFilePreview(file, args.line);
       return {
         content: [{ type: 'text', text: `Loaded file ${preview.name}.` }],
-        structuredContent: preview,
+        structuredContent: pack(preview),
       };
     }
 
