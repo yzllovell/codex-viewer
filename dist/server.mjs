@@ -17223,13 +17223,13 @@ function listProjectsAndSessions({
     const projectRows = db.prepare(
       `SELECT cwd, COUNT(*) AS count, MAX(updated_at) AS last_updated
          FROM threads
-         WHERE cwd IS NOT NULL AND cwd <> ''
+         WHERE cwd IS NOT NULL AND cwd <> '' AND (? = '' OR cwd = ?)
            AND (? = 1 OR archived = 0)
            AND (? = 1 OR source NOT LIKE '{"subagent"%')
          GROUP BY cwd
          ORDER BY last_updated DESC
          LIMIT 100`
-    ).all(include_archived ? 1 : 0, include_subagents ? 1 : 0);
+    ).all(cwd.trim(), cwd.trim(), include_archived ? 1 : 0, include_subagents ? 1 : 0);
     const primaryCwdByRepo = /* @__PURE__ */ new Map();
     for (const p of projectRows) {
       const wt = parseWorktreeInfo(p.cwd);
@@ -18000,7 +18000,8 @@ function getSessionImage({ session_id, source_line = -1, embed_index = 0, image_
       }
     }
   }
-  if (image_path && typeof image_path === "string" && fs.existsSync(image_path)) {
+  if (image_path && typeof image_path === "string") {
+    image_path = resolveSessionPath(session_id, image_path);
     const ext = path.extname(image_path).toLowerCase();
     const mimeMap = {
       ".png": "image/png",
@@ -18012,7 +18013,7 @@ function getSessionImage({ session_id, source_line = -1, embed_index = 0, image_
     const mime = mimeMap[ext];
     if (mime) {
       const stat = fs.statSync(image_path);
-      if (stat.size <= 5 * 1024 * 1024) {
+      if (stat.isFile() && stat.size <= 5 * 1024 * 1024) {
         const b64 = fs.readFileSync(image_path).toString("base64");
         return { dataUrl: `data:${mime};base64,${b64}`, source: "disk" };
       }
@@ -18020,14 +18021,27 @@ function getSessionImage({ session_id, source_line = -1, embed_index = 0, image_
   }
   return { dataUrl: "", source: "missing" };
 }
-function readLocalFilePreview(filePath, lineHint = 0) {
-  if (!filePath || typeof filePath !== "string") {
-    throw new Error("file_path is required");
+function resolveSessionPath(sessionId, filePath) {
+  if (typeof sessionId !== "string" || typeof filePath !== "string" || !filePath) {
+    throw new Error("A session and local path are required");
   }
-  const cleanPath = decodeURIComponent(filePath.replace(/^file:\/\//i, "").split("#")[0]);
-  if (!fs.existsSync(cleanPath)) {
-    throw new Error(`\u6587\u4EF6\u4E0D\u5B58\u5728: ${cleanPath}`);
+  const db = openReadOnlyDb();
+  let row;
+  try {
+    row = db.prepare("SELECT cwd FROM threads WHERE id = ?").get(sessionId);
+  } finally {
+    db.close();
   }
+  if (!row?.cwd || !path.isAbsolute(row.cwd)) throw new Error("Session workspace unavailable");
+  const root = fs.realpathSync(row.cwd);
+  const target = fs.realpathSync(path.resolve(root, filePath));
+  const relative = path.relative(root, target);
+  if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+    throw new Error("File is outside the session workspace");
+  }
+  return target;
+}
+function readLocalFilePreview(cleanPath, lineHint = 0) {
   const stat = fs.statSync(cleanPath);
   if (stat.isDirectory()) {
     const entries = fs.readdirSync(cleanPath).slice(0, 200);
@@ -18060,6 +18074,7 @@ function readLocalFilePreview(filePath, lineHint = 0) {
       lineHint: 0
     };
   }
+  if (!stat.isFile()) throw new Error("Only regular files can be previewed");
   const maxBytes = 350 * 1024;
   const fd = fs.openSync(cleanPath, "r");
   let content = "";
@@ -18084,14 +18099,9 @@ function readLocalFilePreview(filePath, lineHint = 0) {
     lineHint: Number(lineHint) || 0
   };
 }
-function openPathInOs(filePath) {
-  const cleanPath = decodeURIComponent(String(filePath || "").replace(/^file:\/\//i, "").split("#")[0]);
-  if (!cleanPath || !fs.existsSync(cleanPath)) {
-    throw new Error(`\u8DEF\u5F84\u4E0D\u5B58\u5728: ${cleanPath}`);
-  }
-  const platform = process.platform;
-  const cmd = platform === "darwin" ? "/usr/bin/open" : platform === "win32" ? "cmd" : "xdg-open";
-  const args = platform === "win32" ? ["/c", "start", "", cleanPath] : [cleanPath];
+function openPathInOs(cleanPath) {
+  const cmd = process.platform === "darwin" ? "/usr/bin/open" : "xdg-open";
+  const args = [cleanPath];
   return new Promise((resolve, reject) => {
     execFile(cmd, args, (err) => {
       if (err) reject(err);
@@ -18102,7 +18112,7 @@ function openPathInOs(filePath) {
 var server = new Server(
   {
     name: "codex-viewer",
-    version: "0.1.0"
+    version: JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "plugin.json"), "utf8")).version
   },
   {
     capabilities: {
@@ -18121,39 +18131,6 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => ({
       _meta: {
         ui: {
           prefersBorder: false
-        }
-      }
-    },
-    {
-      name: "read_local_file",
-      description: "Read-only preview of a local file referenced in a Codex session.",
-      inputSchema: {
-        type: "object",
-        required: ["file_path"],
-        properties: {
-          file_path: { type: "string" },
-          line: { type: "number" }
-        }
-      },
-      _meta: {
-        ui: {
-          visibility: ["app"]
-        }
-      }
-    },
-    {
-      name: "open_in_os",
-      description: "Open a local file or folder with macOS default application.",
-      inputSchema: {
-        type: "object",
-        required: ["file_path"],
-        properties: {
-          file_path: { type: "string" }
-        }
-      },
-      _meta: {
-        ui: {
-          visibility: ["app"]
         }
       }
     }
@@ -18307,10 +18284,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       description: "Read-only preview of a local file referenced in a Codex session.",
       inputSchema: {
         type: "object",
-        required: ["file_path"],
+        required: ["session_id", "file_path"],
         properties: {
+          session_id: { type: "string" },
           file_path: { type: "string" },
-          line: { type: "number" }
+          line: { type: "number" },
+          path_only: { type: "boolean" }
         }
       },
       _meta: {
@@ -18324,8 +18303,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       description: "Open a local file or folder with macOS default application.",
       inputSchema: {
         type: "object",
-        required: ["file_path"],
+        required: ["session_id", "file_path"],
         properties: {
+          session_id: { type: "string" },
           file_path: { type: "string" }
         }
       },
@@ -18349,6 +18329,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         limit: 180
       });
       const initialSessionId = typeof args.session_id === "string" && args.session_id ? args.session_id : typeof uiState?.lastSelectedId === "string" ? uiState.lastSelectedId : "";
+      const initialCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
+      const visibleSelection = !initialCwd || listing.sessions.some((s) => s.id === initialSessionId);
       return {
         content: [
           {
@@ -18356,11 +18338,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             text: `Opened Codex Viewer (${listing.sessions.length} sessions across ${listing.projects.length} projects).`
           }
         ],
-        structuredContent: {
-          ...listing,
-          initialSessionId,
-          initialCwd: typeof args.cwd === "string" ? args.cwd : "",
-          uiState
+        _meta: {
+          viewer: {
+            ...listing,
+            initialSessionId: visibleSelection ? initialSessionId : "",
+            initialCwd,
+            uiState
+          }
         }
       };
     }
@@ -18423,14 +18407,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
     }
     if (name === "read_local_file") {
-      const preview = readLocalFilePreview(args.file_path, args.line);
+      const file = resolveSessionPath(args.session_id, args.file_path);
+      if (args.path_only === true) {
+        return { content: [], structuredContent: { path: file } };
+      }
+      const preview = readLocalFilePreview(file, args.line);
       return {
         content: [{ type: "text", text: `Loaded file ${preview.name}.` }],
         structuredContent: preview
       };
     }
     if (name === "open_in_os") {
-      const res = await openPathInOs(args.file_path);
+      const res = await openPathInOs(resolveSessionPath(args.session_id, args.file_path));
       return {
         content: [{ type: "text", text: `Opened ${res.path}.` }],
         structuredContent: res
@@ -18438,7 +18426,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
     throw new Error(`Unknown tool: ${name}`);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = name === "open_codex_viewer" ? "Could not open the local Codex database. Check CODEX_HOME and the supported schema in the README." : err instanceof Error ? err.message : String(err);
     return {
       isError: true,
       content: [{ type: "text", text: `Error: ${message}` }]

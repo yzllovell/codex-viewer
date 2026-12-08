@@ -3,6 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import manifest from '../plugin.json';
 import { Marked } from 'marked';
 import { z } from 'zod';
 
@@ -174,6 +175,12 @@ markedInstance.use({
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : ` title="${escapeHtml(safeHref)}"`;
       return `<a href="${escapeHtml(safeHref)}" data-href="${escapeHtml(safeHref)}"${titleAttr}>${label}</a>`;
     },
+    image({ text, href }) {
+      const label = escapeHtml(text || 'Image');
+      return /^https?:\/\//i.test(href)
+        ? `<a href="${escapeHtml(href)}" data-href="${escapeHtml(href)}">${label}</a>`
+        : label;
+    },
     code({ text, lang }) {
       const id = `code_${++codeSeq}`;
       codeStore.set(id, text);
@@ -219,6 +226,7 @@ const state = {
   selectedId: '',
   detail: null as SessionDetail | null,
   query: '',
+  cwd: '',
   includeArchived: false,
   includeSubagents: false,
   loadingList: false,
@@ -269,7 +277,7 @@ let scrollSaveTimer: number | null = null;
 let searchDebounceTimer: number | null = null;
 let toastTimer: number | null = null;
 
-const app = new App({ name: 'Codex Viewer', version: '0.6.0' }, {});
+const app = new App({ name: 'Codex Viewer', version: manifest.version }, {});
 
 function showToast(msg: string) {
   state.toast = msg;
@@ -656,7 +664,7 @@ function renderFileDrawer() {
     try {
       const r = await app.callServerTool({
         name: 'open_in_os',
-        arguments: { file_path: fp.path },
+        arguments: { session_id: state.selectedId, file_path: fp.path },
       });
       if (r.isError) throw new Error('open failed');
       showToast('已在系统默认应用中打开');
@@ -677,8 +685,7 @@ function renderFileDrawer() {
   }
 }
 
-async function openFilePreviewDrawer(fileUriOrPath: string, lineHint = 0) {
-  const cleanPath = decodeURIComponent(fileUriOrPath.replace(/^file:\/\//i, '').split('#')[0]);
+async function openFilePreviewDrawer(cleanPath: string, lineHint = 0) {
   filePreview = {
     path: cleanPath,
     name: cleanPath.split('/').pop() || cleanPath,
@@ -690,7 +697,7 @@ async function openFilePreviewDrawer(fileUriOrPath: string, lineHint = 0) {
   try {
     const res = await app.callServerTool({
       name: 'read_local_file',
-      arguments: { file_path: cleanPath, line: lineHint },
+      arguments: { session_id: state.selectedId, file_path: cleanPath, line: lineHint },
     });
     if (res.isError) {
       throw new Error(
@@ -741,12 +748,25 @@ async function handleLinkClick(rawHref: string) {
     const lineMatch = hash ? hash.match(/^L?(\d+)/i) : null;
     const lineHint = lineMatch ? Number(lineMatch[1]) : 0;
 
-    // Try AGY native side-pane file view first (works in aux_pane / conversation views)
+    let localPath: string;
+    try {
+      localPath = decodeURIComponent(new URL(baseUri).pathname);
+      const checked = await app.callServerTool({
+        name: 'read_local_file',
+        arguments: { session_id: state.selectedId, file_path: localPath, path_only: true },
+      });
+      if (checked.isError) throw new Error('Access denied');
+      localPath = (checked.structuredContent as { path: string }).path;
+    } catch {
+      showToast('只能打开当前会话工作目录内的现有文件');
+      return;
+    }
+    // Use the canonical path in both the host side pane and the fallback drawer.
     try {
       const result = await app.request(
         {
           method: 'com.google.antigravity/toggle-aux-pane',
-          params: { tabType: 'fileView', uri: baseUri },
+          params: { tabType: 'fileView', uri: 'file://' + localPath.split('/').map(encodeURIComponent).join('/') },
         },
         z.object({ isError: z.boolean().optional() }).passthrough()
       );
@@ -756,7 +776,7 @@ async function handleLinkClick(rawHref: string) {
     }
 
     // In global full-page view (no aux pane), open our built-in read-only file preview drawer!
-    await openFilePreviewDrawer(baseUri, lineHint);
+    await openFilePreviewDrawer(localPath, lineHint);
     return;
   }
 
@@ -948,6 +968,7 @@ function deleteCustomGroup(id: string) {
 }
 
 async function fetchSessionList(silent = false) {
+  const requestCwd = state.cwd;
   if (silent) {
     if (listPollInFlight) return;
     listPollInFlight = true;
@@ -961,6 +982,7 @@ async function fetchSessionList(silent = false) {
     const res = await app.callServerTool({
       name: 'list_codex_sessions',
       arguments: {
+        cwd: state.cwd,
         query: state.query,
         include_archived: state.includeArchived,
         include_subagents: state.includeSubagents,
@@ -982,7 +1004,7 @@ async function fetchSessionList(silent = false) {
       projects?: ProjectSummary[];
       sessions?: SessionSummary[];
     };
-    if (sc?.unchanged) return;
+    if (requestCwd !== state.cwd || sc?.unchanged) return;
     if (sc) {
       if (sc.dbMtimeMs) state.lastDbMtimeMs = sc.dbMtimeMs;
       const nextSessions = sc.sessions || [];
@@ -1009,9 +1031,12 @@ async function fetchSessionList(silent = false) {
   }
 }
 
+let detailRequest = 0;
+
 async function fetchSessionDetail(sessionId: string, silent = false) {
   if (!sessionId) return;
   if (silent && detailPollInFlight) return;
+  const request = ++detailRequest;
 
   const scrollEl = document.getElementById('timeline-scroll');
   const wasNearBottom = scrollEl
@@ -1045,6 +1070,7 @@ async function fetchSessionDetail(sessionId: string, silent = false) {
         known_size: silent && prevDetail?.fileSize != null ? prevDetail.fileSize : -1,
       },
     });
+    if (request !== detailRequest) return;
     if (res.isError) {
       if (!silent) {
         throw new Error(
@@ -1089,15 +1115,17 @@ async function fetchSessionDetail(sessionId: string, silent = false) {
       scheduleScrollRestore(sessionId, 'bottom');
     }
   } catch (err) {
-    if (!silent) {
+    if (!silent && request === detailRequest) {
       state.error = err instanceof Error ? err.message : String(err);
       render();
     }
   } finally {
     if (silent) {
       detailPollInFlight = false;
-    } else {
+    } else if (request === detailRequest) {
       state.loadingDetail = false;
+      const refresh = document.querySelector<HTMLButtonElement>('#btn-refresh-detail');
+      if (refresh) refresh.disabled = false;
     }
   }
 }
@@ -2071,9 +2099,8 @@ function render() {
     btn.addEventListener('click', () => {
       const sid = btn.dataset.sid || '';
       if (sid) {
-        state.selectedId = sid;
-        persistUiState();
         void fetchSessionDetail(sid);
+        persistUiState();
       }
     });
 
@@ -2164,32 +2191,45 @@ function render() {
   }
 }
 
-app.ontoolinput = () => {
+app.ontoolinput = (input) => {
+  state.cwd = typeof input.arguments?.cwd === 'string' ? input.arguments.cwd.trim() : '';
   state.loadingList = true;
   render();
 };
 
 app.ontoolresult = (result) => {
   state.loadingList = false;
-  const sc = result.structuredContent as
+  const sc = result._meta?.viewer as
     | {
         projects?: ProjectSummary[];
         sessions?: SessionSummary[];
         initialSessionId?: string;
+        initialCwd?: string;
         uiState?: PersistedUiState | null;
       }
     | undefined;
   if (sc) {
+    state.cwd = sc.initialCwd || '';
     applyPersistedUiState(sc.uiState);
     if (typeof (sc as { dbMtimeMs?: number }).dbMtimeMs === 'number') {
       state.lastDbMtimeMs = (sc as { dbMtimeMs?: number }).dbMtimeMs || 0;
     }
     state.projects = sc.projects || [];
     state.sessions = sc.sessions || [];
+    if (state.cwd && !state.sessions.some(s => s.id === state.selectedId)) {
+      ++detailRequest;
+      state.selectedId = '';
+      state.detail = null;
+      state.loadingDetail = false;
+    }
     if (sc.initialSessionId) {
       void fetchSessionDetail(sc.initialSessionId);
       return;
     }
+  } else if (result.isError) {
+    state.error = result.content?.find(item => item.type === 'text')?.text || '无法打开数据库';
+  } else {
+    void fetchSessionList();
   }
   render();
 };

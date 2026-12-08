@@ -12,15 +12,11 @@ fi
 is_node_compatible() {
   local bin="$1"
   [[ -x "$bin" ]] || return 1
-  local ver
-  ver="$("$bin" -p "process.versions.node" 2>/dev/null || true)"
-  [[ -n "$ver" ]] || return 1
-  local major minor
-  IFS='.' read -r major minor _ <<< "$ver"
-  if (( major > 22 )) || { (( major == 22 )) && (( minor >= 5 )); }; then
-    return 0
-  fi
-  return 1
+  "$bin" --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    process.exit((major > 22 || (major === 22 && minor >= 13)) && DatabaseSync ? 0 : 1);
+  ' >/dev/null 2>&1
 }
 
 find_node() {
@@ -48,11 +44,11 @@ find_node() {
     "${HOME}/.fnm/current/bin/node"
   )
 
-  # Add nvm versions sorted newest first
+  # Try installed nvm versions
   if [[ -d "${HOME}/.nvm/versions/node" ]]; then
     while IFS= read -r nvm_node; do
       candidates+=("$nvm_node")
-    done < <(ls -1d "${HOME}/.nvm/versions/node"/v*/bin/node 2>/dev/null | sort -rV)
+    done < <(ls -1d "${HOME}/.nvm/versions/node"/v*/bin/node 2>/dev/null | sort -r)
   fi
 
   for cand in "${candidates[@]}"; do
@@ -67,8 +63,8 @@ find_node() {
 
 NODE_BIN="$(find_node || true)"
 if [[ -z "${NODE_BIN}" ]]; then
-  echo "[codex-viewer] Error: Node.js >= 22.5 (with built-in node:sqlite) is required." >&2
-  echo "[codex-viewer] Install Node.js 22.5+ or set CODEX_VIEWER_NODE=/path/to/node." >&2
+  echo "[codex-viewer] Error: Node.js >= 22.13 (with built-in node:sqlite) is required." >&2
+  echo "[codex-viewer] Install Node.js 22.13+ or set CODEX_VIEWER_NODE=/path/to/node." >&2
   exit 1
 fi
 
