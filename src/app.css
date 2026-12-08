@@ -1363,6 +1363,9 @@ details.tool-row > summary:hover {
 }
 
 @media (max-width: 720px) {
+  /* Keep iOS from zooming the entire remote view when a text field gets focus. */
+  .search-input, .inline-group-input { font-size: 16px; }
+
   .sidebar {
     width: 100%;
     border-right: none;

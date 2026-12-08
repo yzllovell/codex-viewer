@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,6 +52,8 @@ test('distributed plugin works with isolated Codex data and no installed depende
   const { resources } = await client.listResources();
   assert.deepEqual(resources.map(r => r.uri), ['ui://codex-viewer/app.html']);
   const { contents } = await client.readResource({ uri: resources[0].uri });
+  // Budget the actual remote resource, including markup, styles and scripts.
+  assert.ok(Buffer.byteLength(contents[0].text) <= 128 * 1024, 'Panel exceeds the 128 KiB remote loading budget');
   assert.equal(contents[0].text, fs.readFileSync(path.join(plugin, 'dist/app.html'), 'utf8'));
   const { tools } = await client.listTools();
   for (const tool of tools.filter(tool => tool.name !== 'open_codex_viewer')) {
@@ -82,6 +86,28 @@ test('distributed plugin works with isolated Codex data and no installed depende
   fs.writeFileSync(note, 'synthetic note');
   const preview = await call('read_local_file', { session_id: 'sample', file_path: note });
   assert.equal(preview.structuredContent.content, 'synthetic note');
+  const attachment = randomBytes(2 * 1024 * 1024 + 17);
+  const image = path.join(project, 'large.png');
+  fs.writeFileSync(image, attachment);
+  for (const gzip of [true, false]) {
+    const first = await client.callTool({
+      name: 'get_codex_image', arguments: { session_id: 'sample', image_path: image },
+      _meta: { 'codex-viewer/gzip': gzip },
+    });
+    const transfer = first.structuredContent.panelTransfer;
+    assert.equal(transfer.gzip, gzip);
+    assert.ok(transfer.count > 1);
+    const parts = [Buffer.from(transfer.first, 'base64')];
+    for (let index = 1; index < transfer.count; index++) {
+      const chunk = await call('read_panel_chunk', { id: transfer.id, index });
+      assert.ok(Buffer.byteLength(JSON.stringify(chunk)) < 150 * 1024);
+      parts.push(Buffer.from(chunk.structuredContent.data, 'base64'));
+    }
+    const bytes = Buffer.concat(parts);
+    const decoded = JSON.parse((gzip ? gunzipSync(bytes) : bytes).toString('utf8'));
+    assert.equal(decoded.dataUrl, 'data:image/png;base64,' + attachment.toString('base64'));
+  }
+
   const link = path.join(project, 'outside.png');
   fs.symlinkSync(dbPath, link);
   for (const name of ['read_local_file', 'open_in_os', 'get_codex_image']) {
