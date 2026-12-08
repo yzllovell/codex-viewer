@@ -1,5 +1,7 @@
 # Codex Viewer for Antigravity
 
+English · [简体中文](README.zh-CN.md)
+
 Browse your local Codex sessions from Google Antigravity (AGY). The viewer reads Codex Desktop, CLI, and headless session records without starting Codex or taking a thread writer lock. You can keep a transcript open while another process runs `codex exec resume`.
 
 The Chinese-language panel groups sessions by project, identifies worktrees, renders messages and tool calls, and refreshes active transcripts. It supports search, older turns, image attachments, custom groups and saved scroll positions. A running indicator is inferred from recent events. Lock indicators reflect files observed on disk.
@@ -14,7 +16,7 @@ Use macOS or Linux with Bash, Node.js **22.13.0 or later** with `node:sqlite`, a
    ```sh
    plugin_dir="$HOME/.gemini/config/plugins/codex-viewer"
    mkdir -p "$plugin_dir"
-   cp -R assets bin dist plugin.json mcp_config.json LICENSE README.md "$plugin_dir/"
+   cp -R assets bin dist plugin.json mcp_config.json LICENSE README.md README.zh-CN.md "$plugin_dir/"
    ```
 
 3. Restart Antigravity and open **Codex Viewer** from the left sidebar or the right pane's **+** menu. Select a session to see its transcript. The committed bundles contain the runtime dependencies.
