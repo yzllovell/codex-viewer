@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "codex-viewer": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/bin/start.sh", "--data_dir=${PLUGIN_DATA}"]
+    }
+  }
+}

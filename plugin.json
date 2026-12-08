@@ -1,0 +1,12 @@
+{
+  "name": "codex-viewer",
+  "displayName": "Codex Viewer",
+  "version": "1.0.0",
+  "description": "Read-only Codex session viewer for Antigravity. Browse local Codex threads, worktrees, and live transcripts without acquiring Codex Desktop writer locks.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Codex Viewer panel to browse recent Codex sessions",
+    "Show me the latest Codex sessions in the current workspace",
+    "Open Codex Viewer so I can monitor a running Codex session without locking it"
+  ]
+}
